@@ -4,6 +4,10 @@ import json
 from decimal import Decimal, DecimalException, localcontext, ROUND_UP
 from collections import Counter
 import sys
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
 
 
 def unique_fields(pairs):
@@ -63,6 +67,36 @@ def merge(before, after, tolerance):
             a, b = next(left, None), next(right, None)
 
 
+def disk_merge(before, after, tolerance):
+    """Use SQLite's on-disk B-tree for unordered, larger-than-memory inputs.
+
+    Store the original line so that reordering never coerces a decimal to float.
+    A private temporary directory owns the DB and any SQLite sidecar files.
+    """
+    with tempfile.TemporaryDirectory(prefix="response-audit-") as tmp:
+        with closing(sqlite3.connect(Path(tmp) / "sort.db")) as db:
+            db.execute("PRAGMA cache_size = -4096")
+            db.execute("CREATE TABLE records (side INTEGER, id TEXT, raw TEXT, "
+                       "PRIMARY KEY(side,id)) WITHOUT ROWID")
+            with db:
+                for side, lines in enumerate((before, after)):
+                    for number, raw in enumerate(lines, 1):
+                        try:
+                            key, _ = next(records([raw]))
+                            db.execute("INSERT INTO records VALUES (?, ?, ?)", (side, key, raw))
+                        except sqlite3.IntegrityError as error:
+                            raise ValueError(f"Input {side+1} line {number}: duplicate ID") from error
+                        except ValueError as error:
+                            raise ValueError(f"Input {side+1} line {number}: invalid record") from error
+
+            def sorted_lines(side):
+                sql = "SELECT raw FROM records WHERE side = ? ORDER BY id"
+                for (raw,) in db.execute(sql, (side,)):
+                    yield raw
+
+            yield from merge(sorted_lines(0), sorted_lines(1), tolerance)
+
+
 def diff(left, right, tolerance, path=""):
     if type(left) != type(right):
         yield path, "type"
@@ -94,7 +128,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before")
     parser.add_argument("after")
-    parser.add_argument("--sorted", action="store_true", help="Stream strictly sorted IDs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--disk", action="store_true", help="Index unordered input on temporary disk")
+    mode.add_argument("--sorted", action="store_true", help="Stream strictly sorted IDs")
     parser.add_argument("--summary", action="store_true", help="Only print counts by reason")
     parser.add_argument("--tolerance", default="0")
     args = parser.parse_args()
@@ -104,13 +140,17 @@ def main():
         if not tolerance.is_finite() or tolerance < 0:
             parser.error("Tolerance must be finite and nonnegative")
         with open(args.before, encoding="utf8") as before, open(args.after, encoding="utf8") as after:
-            changes = (merge(before, after, tolerance) if args.sorted
-                       else diff(index(before), index(after), tolerance))
+            if args.disk:
+                changes = disk_merge(before, after, tolerance)
+            elif args.sorted:
+                changes = merge(before, after, tolerance)
+            else:
+                changes = diff(index(before), index(after), tolerance)
             for pointer, reason in changes:
                 counts[reason] += 1
                 if not args.summary:
                     print(json.dumps({"path": pointer, "change": reason}))
-    except (ValueError, OSError, DecimalException, RecursionError) as error:
+    except (ValueError, OSError, sqlite3.Error, DecimalException, RecursionError) as error:
         print(f"Audit incomplete: {error}", file=sys.stderr)
         return 2
     if args.summary:

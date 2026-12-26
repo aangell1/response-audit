@@ -4,7 +4,7 @@ import sys
 import time
 import tracemalloc
 from tempfile import TemporaryFile
-from audit import index, merge, diff
+from audit import index, merge, diff, disk_merge
 
 for size in map(int, sys.argv[1:] or [1000, 10000, 50000]):
     with TemporaryFile("w+") as a, TemporaryFile("w+") as b:
@@ -13,12 +13,13 @@ for size in map(int, sys.argv[1:] or [1000, 10000, 50000]):
             print(json.dumps(row), file=a)
             row["value"] += int(i % 100 == 0)
             print(json.dumps(row), file=b)
-        for mode in ("indexed", "stream"):
+        for mode in ("indexed", "stream", "disk"):
             a.seek(0)
             b.seek(0)
             tracemalloc.start()
             start = time.perf_counter()
-            changes = merge(a, b, 0) if mode == "stream" else diff(index(a), index(b), 0)
+            changes = (diff(index(a), index(b), 0) if mode == "indexed"
+                       else (merge if mode == "stream" else disk_merge)(a, b, 0))
             count = sum(1 for _ in changes)
             elapsed = time.perf_counter() - start
             peak = tracemalloc.get_traced_memory()[1]

@@ -17,6 +17,28 @@ The demo intentionally exits **1** with four differences. The flag for q1 change
 
 Each output line identifies a change by JSON Pointer under the request ID. Values are omitted, but IDs and field names remain visible. Object order is irrelevant and array positions matter. Duplicate record IDs fail validation. Decimal parsing makes the tolerance boundary inclusive for the example.
 
+## Choose an execution plan
+
+| Input | Option | Main cost |
+| --- | --- | --- |
+| Small and unordered | Default | Two in-memory indexes |
+| Strictly increasing string IDs | `--sorted` | One record per cursor plus nested comparison state |
+| Unordered and larger than memory | `--disk` | Temporary disk space and index construction |
+
+```sh
+python3 audit.py before.jsonl after.jsonl --disk --summary --tolerance 0.001
+```
+
+The shuffled fixture reports one addition, two removals and one changed value. The expected process exit code is 1. The disk and sorted modes are mutually exclusive.
+
+The disk plan inserts each validated line into a temporary SQLite table keyed by (side, ID). A uniqueness constraint rejects duplicate IDs before findings are produced. Two ordered scans then reuse the streaming merge. Storing the original JSON text preserves decimal precision across the disk boundary. The index takes O(N log N) insertion work, followed by linear scans and per-record comparison.
+
+Choose temporary storage with room for both inputs plus index overhead. The temporary directory holds raw request data. Its context manager removes files on normal completion, exceptions and explicit generator close. Abrupt process termination can leave files behind. SQLite's 4 MiB cache setting is a target, not a process memory limit.
+
+### Reproduction
+
+`python3 benchmark.py 50000` compares the three strategies on the same generated inputs. In one local run with allocation tracing, indexing took 5.11 s, presorted merge took 5.09 s and the disk plan took 8.90 s. Each found 500 differences. These inputs are already ordered, so this measures disk overhead under favorable insertion order. SQLite's native allocations and filesystem cache are outside the Python trace. [Disk tests](test_disk.py) check shuffled Unicode keys, exact decimal boundaries, duplicate rejection and cleanup after cancellation.
+
 ## Comparing exports larger than memory
 
 The default path builds two indexes. For exports ordered by ID, use `--sorted` to merge two cursors. Equal keys trigger a recursive comparison. An unmatched smaller key is emitted immediately because it cannot occur later on the other side. Only the current records, parser state and nested comparison data need to fit in memory. Input IDs must be strictly increasing in Python string order. For example, "10" precedes "2". Sort by parsed ID upstream, never by the entire JSON line.
